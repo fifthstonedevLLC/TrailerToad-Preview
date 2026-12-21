@@ -32,6 +32,26 @@ ${d.message}`;
       status.textContent = 'We couldn’t send the form, so we opened your email app instead. You can also call or text (319) 404-7001.';
     };
 
+    // Cloudflare Turnstile: the site key comes from the server's environment (GET /api/config).
+    // If the API is unreachable or Turnstile is off, the form works as before (mailto fallback included).
+    const tsBox = document.getElementById('turnstile');
+    let tsWidget = null;
+    const tsToken = () => (tsWidget !== null && window.turnstile ? turnstile.getResponse(tsWidget) : '');
+    const tsReset = () => { if (tsWidget !== null && window.turnstile) turnstile.reset(tsWidget); };
+    if (tsBox) {
+      fetch('/api/config').then(r => r.ok ? r.json() : {}).then(({ turnstileSiteKey: sitekey } = {}) => {
+        if (!sitekey) return;
+        window.onTurnstileLoad = () => {
+          tsBox.hidden = false;
+          tsWidget = turnstile.render(tsBox, { sitekey, action: 'quote', theme: 'light', 'refresh-expired': 'auto' });
+        };
+        const s = document.createElement('script');
+        s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoad';
+        s.async = true;
+        document.head.appendChild(s);
+      }).catch(() => {});
+    }
+
     form.addEventListener('submit', async e => {
       e.preventDefault();
       if (submit.disabled) return;
@@ -43,6 +63,8 @@ ${d.message}`;
       if (!d.email && !d.phone) return flag([field('email'), field('phone')], 'Please add an email or phone number so we can reach you.');
       if (d.email && !field('email').checkValidity()) return flag([field('email')], 'That email address doesn’t look right.');
       if (!d.message) return flag([field('message')], 'Please add a short note about what you tow.');
+      const token = tsToken();
+      if (tsWidget !== null && !token) { status.textContent = 'Please finish the security check just above the Send button.'; return; }
 
       submit.disabled = true;
       submit.setAttribute('aria-busy', 'true');
@@ -51,9 +73,10 @@ ${d.message}`;
         const res = await fetch('/api/quote', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...d, elapsed: Date.now() - loadedAt }),
+          body: JSON.stringify({ ...d, elapsed: Date.now() - loadedAt, turnstile: token }),
         });
         const out = await res.json().catch(() => ({}));
+        tsReset(); // tokens are single use, so get a fresh one for any retry
         if (res.ok) {
           form.reset();
           status.textContent = d.email
@@ -61,7 +84,7 @@ ${d.message}`;
             : 'Thanks! Your request is on its way. We’ll call or text you back.';
         } else if (res.status === 400 && out.field && field(out.field)) {
           flag([field(out.field)], out.error);
-        } else if (res.status === 429) {
+        } else if (res.status === 429 || res.status === 403) {
           status.textContent = out.error;
         } else {
           mailtoFallback(d);
